@@ -7,7 +7,7 @@ VI-Trim splits large video files of any format into smaller chunks strictly unde
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![GUI: egui / eframe](https://img.shields.io/badge/GUI-eframe%20%2F%20egui-blue)](https://github.com/emilk/egui)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://www.microsoft.com/windows)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 
 ---
 

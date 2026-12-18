@@ -6,17 +6,18 @@ use eframe::egui;
 
 use crate::engine::binary::MediaBinaries;
 use crate::engine::probe::{probe_video, VideoInfo};
-use crate::engine::splitter::{split_video, SplitProgress, SplitResult};
+use crate::engine::splitter::{
+    split_video, SplitOptions, SplitProgress, SplitResult, SubtitleMode,
+};
+use crate::engine::subtitle::{discover_subtitle_tracks, SubtitleTrack};
 use crate::error::Result;
 
-/// Events sent from the background worker thread back to the UI thread.
 pub enum WorkerEvent {
     ProbeFinished(Result<VideoInfo>),
     SplitProgress(SplitProgress),
     SplitFinished(Result<SplitResult>),
 }
 
-/// Finite state machine representing what the UI is currently showing.
 pub enum AppState {
     Idle,
     Probing {
@@ -43,6 +44,9 @@ pub struct VitrimApp {
     pub binaries: Result<MediaBinaries>,
     pub state: AppState,
     pub max_chunk_mb: u64,
+    pub subtitle_tracks: Vec<SubtitleTrack>,
+    pub default_subtitle_idx: Option<usize>,
+    pub subtitle_mode: SubtitleMode,
     rx: Option<mpsc::Receiver<WorkerEvent>>,
     pub cancel_flag: Arc<AtomicBool>,
 }
@@ -52,7 +56,10 @@ impl VitrimApp {
         Self {
             binaries: MediaBinaries::locate(),
             state: AppState::Idle,
-            max_chunk_mb: 2000, // Strict 2,000 MB (2 GB decimal) default
+            max_chunk_mb: 2000,
+            subtitle_tracks: Vec::new(),
+            default_subtitle_idx: None,
+            subtitle_mode: SubtitleMode::EmbedInVideo,
             rx: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -62,13 +69,41 @@ impl VitrimApp {
         matches!(self.state, AppState::Probing { .. } | AppState::Splitting { .. })
     }
 
-    /// Spawns a background thread to run `ffprobe` on the selected/dropped file.
-    pub fn start_probe(&mut self, path: PathBuf, ctx: egui::Context) {
-        let binaries = match &self.binaries {
-            Ok(binaries) => binaries.clone(),
-            Err(_) => return,
-        };
+    pub fn add_subtitle_files(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            if !self.subtitle_tracks.iter().any(|t| t.path == p) {
+                self.subtitle_tracks.push(SubtitleTrack::from_path(p));
+            }
+        }
+        // Automatically mark the first track as Default if none is set yet
+        if self.default_subtitle_idx.is_none() && !self.subtitle_tracks.is_empty() {
+            self.default_subtitle_idx = Some(0);
+        }
+    }
 
+    pub fn remove_subtitle_at(&mut self, idx: usize) {
+        if idx < self.subtitle_tracks.len() {
+            self.subtitle_tracks.remove(idx);
+            self.default_subtitle_idx = match self.default_subtitle_idx {
+                Some(def) if def == idx => self.subtitle_tracks.iter().position(|t| t.enabled),
+                Some(def) if def > idx => Some(def - 1),
+                other => other,
+            };
+        }
+    }
+
+    pub fn clear_subtitles(&mut self) {
+        self.subtitle_tracks.clear();
+        self.default_subtitle_idx = None;
+    }
+
+    pub fn start_probe(&mut self, path: PathBuf, ctx: egui::Context) {
+        let Ok(binaries) = &self.binaries else {
+            return;
+        };
+        let binaries = binaries.clone();
+
+        self.clear_subtitles();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.state = AppState::Probing { path: path.clone() };
@@ -80,16 +115,21 @@ impl VitrimApp {
         });
     }
 
-    /// Spawns a background thread to split the video into chunks under `max_chunk_mb`.
     pub fn start_split(&mut self, info: VideoInfo, ctx: egui::Context) {
-        let binaries = match &self.binaries {
-            Ok(binaries) => binaries.clone(),
-            Err(_) => return,
+        let Ok(binaries) = &self.binaries else {
+            return;
         };
+        let binaries = binaries.clone();
 
         self.cancel_flag.store(false, Ordering::Relaxed);
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let max_chunk_bytes = self.max_chunk_mb * 1_000_000;
+
+        let options = SplitOptions {
+            subtitle_tracks: self.subtitle_tracks.clone(),
+            default_track_index: self.default_subtitle_idx,
+            subtitle_mode: self.subtitle_mode,
+        };
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -110,22 +150,27 @@ impl VitrimApp {
             let tx_progress = tx.clone();
             let ctx_progress = ctx.clone();
 
-            let result = split_video(&binaries, &info, max_chunk_bytes, &cancel_flag, move |p| {
-                let _ = tx_progress.send(WorkerEvent::SplitProgress(p));
-                ctx_progress.request_repaint();
-            });
+            let result = split_video(
+                &binaries,
+                &info,
+                max_chunk_bytes,
+                &options,
+                &cancel_flag,
+                move |p| {
+                    let _ = tx_progress.send(WorkerEvent::SplitProgress(p));
+                    ctx_progress.request_repaint();
+                },
+            );
 
             let _ = tx.send(WorkerEvent::SplitFinished(result));
             ctx.request_repaint();
         });
     }
 
-    /// Signals the running FFmpeg worker to stop and clean up partial files.
     pub fn cancel_split(&self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
     }
 
-    /// Non-blockingly reads any pending worker events on every UI frame.
     pub fn poll_worker(&mut self) {
         let mut clear_rx = false;
 
@@ -133,6 +178,13 @@ impl VitrimApp {
             while let Ok(event) = rx.try_recv() {
                 match event {
                     WorkerEvent::ProbeFinished(Ok(info)) => {
+                        let discovered = discover_subtitle_tracks(&info.path);
+                        self.default_subtitle_idx = if !discovered.is_empty() {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        self.subtitle_tracks = discovered;
                         self.state = AppState::Ready { info };
                         clear_rx = true;
                     }
@@ -181,12 +233,16 @@ impl VitrimApp {
     }
 }
 
-/// Opens Windows File Explorer directly to the folder containing `path`.
 pub fn open_folder_for(path: &Path) {
     if let Some(parent) = path.parent() {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(parent)
-            .spawn();
+        #[cfg(windows)]
+        let _ = std::process::Command::new("explorer.exe").arg(parent).spawn();
+
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(parent).spawn();
     }
 }
 

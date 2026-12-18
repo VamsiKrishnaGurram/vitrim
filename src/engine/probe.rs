@@ -5,6 +5,14 @@ use serde::Deserialize;
 use crate::engine::binary::{hidden_command, MediaBinaries};
 use crate::error::{Result, VitrimError};
 
+/// Metadata for a subtitle stream already embedded inside the source video.
+#[derive(Debug, Clone)]
+pub struct EmbeddedSubtitle {
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+}
+
 /// Clean, validated metadata about a video file.
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
@@ -13,6 +21,7 @@ pub struct VideoInfo {
     pub duration_secs: f64,
     pub video_codec: String,
     pub format_name: String,
+    pub embedded_subtitles: Vec<EmbeddedSubtitle>,
 }
 
 // --- Internal structs matching ffprobe's JSON output ---
@@ -29,11 +38,18 @@ struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     disposition: Option<FfprobeDisposition>,
+    tags: Option<FfprobeTags>,
 }
 
 #[derive(Debug, Deserialize)]
 struct FfprobeDisposition {
     attached_pic: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeTags {
+    language: Option<String>,
+    title: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +108,18 @@ pub fn probe_video(binaries: &MediaBinaries, input: &Path) -> Result<VideoInfo> 
         ));
     };
 
+    // Collect existing embedded subtitle streams
+    let embedded_subtitles: Vec<EmbeddedSubtitle> = parsed
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
+        .map(|s| EmbeddedSubtitle {
+            codec: s.codec_name.clone().unwrap_or_else(|| "unknown".to_string()),
+            language: s.tags.as_ref().and_then(|t| t.language.clone()),
+            title: s.tags.as_ref().and_then(|t| t.title.clone()),
+        })
+        .collect();
+
     let format = parsed.format.ok_or_else(|| {
         VitrimError::InvalidMedia("Missing container format metadata.".to_string())
     })?;
@@ -116,5 +144,6 @@ pub fn probe_video(binaries: &MediaBinaries, input: &Path) -> Result<VideoInfo> 
         format_name: format
             .format_name
             .unwrap_or_else(|| "unknown".to_string()),
+        embedded_subtitles,
     })
 }

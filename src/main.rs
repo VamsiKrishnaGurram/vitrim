@@ -10,8 +10,8 @@ use ui::state::VitrimApp;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 420.0])
-            .with_min_inner_size([460.0, 360.0])
+            .with_inner_size([580.0, 480.0])
+            .with_min_inner_size([480.0, 420.0])
             .with_icon(app_icon()?),
         ..Default::default()
     };

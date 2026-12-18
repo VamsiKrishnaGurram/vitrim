@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui;
 
+use crate::engine::splitter::SubtitleMode;
 use crate::ui::state::{format_duration, format_size, open_folder_for, AppState, VitrimApp};
 
 impl eframe::App for VitrimApp {
@@ -162,7 +163,7 @@ impl VitrimApp {
         info: &crate::engine::probe::VideoInfo,
         ctx: egui::Context,
     ) {
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         let filename = info
             .path
             .file_name()
@@ -170,11 +171,11 @@ impl VitrimApp {
             .unwrap_or("Unknown file");
 
         egui::Frame::group(ui.style())
-            .inner_margin(14.0)
+            .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.strong(filename);
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(format!("Size: {}", format_size(info.size_bytes)));
                     ui.separator();
@@ -182,9 +183,28 @@ impl VitrimApp {
                     ui.separator();
                     ui.label(format!("Codec: {}", info.video_codec));
                 });
+
+                if !info.embedded_subtitles.is_empty() {
+                    ui.add_space(4.0);
+                    let langs: Vec<String> = info
+                        .embedded_subtitles
+                        .iter()
+                        .map(|s| {
+                            s.language
+                                .clone()
+                                .unwrap_or_else(|| s.codec.clone())
+                                .to_uppercase()
+                        })
+                        .collect();
+                    ui.weak(format!(
+                        "Embedded subtitles in video: {} track(s) [{}] — preserved automatically",
+                        info.embedded_subtitles.len(),
+                        langs.join(", ")
+                    ));
+                }
             });
 
-        ui.add_space(16.0);
+        ui.add_space(10.0);
         ui.label("Max chunk size:");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.max_chunk_mb, 2000, "2 GB (Default)");
@@ -192,6 +212,87 @@ impl VitrimApp {
             ui.selectable_value(&mut self.max_chunk_mb, 500, "500 MB");
             ui.selectable_value(&mut self.max_chunk_mb, 50, "50 MB (Test)");
         });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label("External subtitles:");
+            if ui.small_button("+ Add Subtitles (.srt, .vtt, .ass)").clicked() {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Subtitle files", &["srt", "vtt", "ass", "ssa"])
+                    .pick_files()
+                {
+                    self.add_subtitle_files(files);
+                }
+            }
+            if !self.subtitle_tracks.is_empty() && ui.small_button("Clear all").clicked() {
+                self.clear_subtitles();
+            }
+        });
+
+        if self.subtitle_tracks.is_empty() {
+            ui.weak("No matching external subtitle files found in folder.");
+        } else {
+            ui.add_space(4.0);
+            let mut remove_idx: Option<usize> = None;
+
+            egui::Frame::group(ui.style())
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(86.0)
+                        .show(ui, |ui| {
+                            for (idx, track) in self.subtitle_tracks.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut track.enabled, "");
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(100, 180, 255),
+                                        format!("[{}]", track.lang_code.to_uppercase()),
+                                    );
+                                    ui.label(track.file_name());
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                            if track.enabled {
+                                                let is_def =
+                                                    self.default_subtitle_idx == Some(idx);
+                                                if ui.radio(is_def, "Default").clicked() {
+                                                    self.default_subtitle_idx = Some(idx);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                });
+
+            if let Some(idx) = remove_idx {
+                self.remove_subtitle_at(idx);
+            }
+
+            let any_enabled = self.subtitle_tracks.iter().any(|t| t.enabled);
+            if any_enabled {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Subtitle output:");
+                    ui.radio_value(
+                        &mut self.subtitle_mode,
+                        SubtitleMode::EmbedInVideo,
+                        "Embed in video (Recommended)",
+                    );
+                    ui.radio_value(
+                        &mut self.subtitle_mode,
+                        SubtitleMode::SidecarFiles,
+                        "Separate synced files",
+                    );
+                });
+            }
+        }
 
         let est_parts =
             ((info.size_bytes as f64) / ((self.max_chunk_mb as f64) * 1_000_000.0)).ceil() as u64;
@@ -201,12 +302,13 @@ impl VitrimApp {
             est_parts.max(1)
         ));
 
-        ui.add_space(20.0);
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
             if ui.button("  Trim Video  ").clicked() {
                 self.start_split(info.clone(), ctx);
             }
             if ui.button("Choose Another File").clicked() {
+                self.clear_subtitles();
                 self.state = AppState::Idle;
             }
         });
@@ -254,16 +356,22 @@ impl VitrimApp {
         result: &crate::engine::splitter::SplitResult,
     ) {
         ui.add_space(10.0);
-        ui.colored_label(
-            egui::Color32::from_rgb(80, 200, 120),
-            format!("Done! Created {} chunk(s).", result.output_files.len()),
-        );
+        let summary = if result.subtitle_files.is_empty() {
+            format!("Done! Created {} chunk(s).", result.output_files.len())
+        } else {
+            format!(
+                "Done! Created {} chunk(s) and {} synced subtitle file(s).",
+                result.output_files.len(),
+                result.subtitle_files.len()
+            )
+        };
+        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), summary);
         ui.add_space(10.0);
 
         egui::ScrollArea::vertical()
-            .max_height(170.0)
+            .max_height(180.0)
             .show(ui, |ui| {
-                for file in &result.output_files {
+                for file in result.output_files.iter().chain(result.subtitle_files.iter()) {
                     let name = file
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -278,12 +386,13 @@ impl VitrimApp {
                 }
             });
 
-        ui.add_space(16.0);
+        ui.add_space(14.0);
         ui.horizontal(|ui| {
             if ui.button("  Open Output Folder  ").clicked() {
                 open_folder_for(&info.path);
             }
             if ui.button("Trim Another Video").clicked() {
+                self.clear_subtitles();
                 self.state = AppState::Idle;
             }
         });
